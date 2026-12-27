@@ -94,6 +94,9 @@ uninstall is needed.
 
 Each real provider test downloads a matching machine image if needed and creates
 a unique temporary VM/distro (2 CPUs, 2048 MiB, 20 GiB virtual disk by default).
+If your Windows temporary directory yields an excessively long Unix socket
+path, specify a short, existing writable directory using `-SandboxParent`.
+The script creates a new randomly named child directory there.
 The machine image, SSH keys, machine configuration, API socket, connections
 file and cache use a fresh directory; environment overrides are scoped to the
 child processes. No existing VM is stopped or removed. The WSL test does not

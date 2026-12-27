@@ -13,6 +13,7 @@ param(
     [string]$Provider = 'wsl',
     [string]$PodmanPath = (Join-Path $PSScriptRoot 'podman.exe'),
     [string]$ReportDirectory,
+    [string]$SandboxParent = ([IO.Path]::GetTempPath()),
     [switch]$Run,
     [switch]$SelfTest,
     [switch]$CrashRecovery,
@@ -181,7 +182,9 @@ function Get-PipeProbe {
             $stream.Flush()
             $reader = [IO.StreamReader]::new($stream)
             try {
-                $response = $reader.ReadToEndAsync().WaitAsync([TimeSpan]::FromSeconds(15)).GetAwaiter().GetResult()
+                $read = $reader.ReadToEndAsync()
+                if (-not $read.Wait(15000)) { throw "Timed out reading API response from $Name." }
+                $response = $read.GetAwaiter().GetResult()
             } finally { $reader.Dispose() }
             Assert-True ($response -match '^HTTP/1\.[01] 200\b') "Pipe $Name did not return HTTP 200."
             Assert-True ($response -match '(?i)Podman Engine|libpod') "Pipe $Name did not identify the Podman API."
@@ -367,7 +370,7 @@ function Get-ProviderBlockReason {
 
 function New-TestContext {
     param([string]$Backend)
-    $root = Join-Path $script:Root $Backend
+    $root = Join-Path $script:Root $Backend.Substring(0, 1)
     Assert-True (-not (Test-Path -LiteralPath $root)) "Test directory already exists: $root"
     $testHome = Join-Path $root 'h'
     $data = Join-Path $root 'd'
@@ -375,14 +378,14 @@ function New-TestContext {
     $cache = Join-Path $root 'c'
     $appData = Join-Path $root 'a'
     $localData = Join-Path $root 'l'
-    foreach ($dir in @($testHome, $data, $temp, $cache, $appData, $localData)) {
-        [void][IO.Directory]::CreateDirectory($dir)
-    }
-    $name = "podman-pp-$($script:RunId)-$Backend"
+    $name = "podman-pp-$($script:RunId)-$($Backend.Substring(0, 1))"
     # The Go client uses a maximum 103-character AF_UNIX path. Fail before
     # provisioning rather than relying on links outside the test directory.
     $longest = Join-Path $temp "podman\$name-api.sock"
-    Assert-True ($longest.Length -lt 100) 'Temporary path is too long for a Windows Unix socket; launch from a user with a shorter TEMP path.'
+    Assert-True ($longest.Length -lt 100) "Temporary path is too long for a Windows Unix socket ($($longest.Length) characters); use -SandboxParent with a short existing writable directory."
+    foreach ($dir in @($testHome, $data, $temp, $cache, $appData, $localData)) {
+        [void][IO.Directory]::CreateDirectory($dir)
+    }
     $conf = Join-Path $root 'containers.conf'
     $connections = Join-Path $root 'connections.json'
     # No host directory mounts or shared WSL user-mode networking.
@@ -736,7 +739,9 @@ try {
     Assert-True (-not (Test-Path -LiteralPath $ReportDirectory)) 'Report directory already exists; refusing to overwrite it.'
     [void][IO.Directory]::CreateDirectory($ReportDirectory)
     $script:ReportCreated = $true
-    $script:Root = Join-Path ([IO.Path]::GetTempPath()) "pp-$($script:RunId)"
+    $parent = (Resolve-Path -LiteralPath $SandboxParent).ProviderPath
+    Assert-True (Test-Path -LiteralPath $parent -PathType Container) 'Sandbox parent must be an existing writable directory.'
+    $script:Root = Join-Path $parent "p$($script:RunId)"
     Assert-True (-not (Test-Path -LiteralPath $script:Root)) 'Temporary sandbox path already exists.'
     [void][IO.Directory]::CreateDirectory($script:Root)
     $script:RootCreated = $true

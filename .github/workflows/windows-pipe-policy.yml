@@ -78,7 +78,7 @@ jobs:
           [void][System.Management.Automation.Language.Parser]::ParseFile($script, [ref]$tokens, [ref]$errors)
           if ($errors.Count -gt 0) { $errors | Out-String | Write-Error }
           $report = Join-Path $env:RUNNER_TEMP 'pipe-policy-selftest'
-          pwsh -NoProfile -File $script -SelfTest -ReportDirectory $report
+          pwsh -NoProfile -File $script -SelfTest -ReportDirectory $report -SandboxParent $env:RUNNER_TEMP
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item -LiteralPath (Join-Path $report 'report.json') -Destination (Join-Path $bundle 'ci-selftest.json')
       - name: Upload Windows portable test bundle
