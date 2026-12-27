@@ -31,8 +31,60 @@ jobs:
           $tags = 'remote exclude_graphdriver_btrfs containers_image_openpgp'
           go test -mod=vendor -tags $tags ./pkg/machine/define ./pkg/machine/vmconfigs ./pkg/machine -run '^(TestWindowsPipe|TestWindowsForwarding|TestCleanupStale)'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go test -mod=vendor -tags $tags ./pkg/machine/wsl ./pkg/machine/hyperv -run '^TestNoHostSetup$'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go test -mod=vendor -tags $tags ./pkg/machine/e2e -run '^$'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build Windows client
         shell: pwsh
         run: .\winmake.ps1 podman-remote
+      - name: Assemble portable test bundle
+        shell: pwsh
+        run: |
+          .\winmake.ps1 win-gvproxy
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $bundle = Join-Path $PWD 'dist/windows-pipe-policy'
+          New-Item -ItemType Directory -Path $bundle -Force | Out-Null
+          foreach ($name in @('podman.exe', 'gvproxy.exe', 'win-sshproxy.exe')) {
+            $source = Join-Path 'bin/windows' $name
+            if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { throw "Missing binary: $source" }
+            $stream = [IO.File]::OpenRead((Resolve-Path -LiteralPath $source).Path)
+            try { if ($stream.ReadByte() -ne 77 -or $stream.ReadByte() -ne 90) { throw "Not a Windows executable: $source" } }
+            finally { $stream.Dispose() }
+            Copy-Item -LiteralPath $source -Destination $bundle
+          }
+          Copy-Item -LiteralPath 'contrib/windows-pipe-policy/Test-WindowsPipePolicy.ps1','contrib/windows-pipe-policy/README.md','LICENSE' -Destination $bundle
+          $hashes = [ordered]@{}
+          foreach ($file in (Get-ChildItem -LiteralPath $bundle -File | Sort-Object Name)) {
+            $hashes[$file.Name] = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash
+          }
+          $proxyVersion = (Select-String -Path go.mod -Pattern 'github.com/containers/gvisor-tap-vsock\s+(\S+)').Matches[0].Groups[1].Value
+          [ordered]@{
+            commit = $env:GITHUB_SHA
+            architecture = 'amd64'
+            goVersion = (go version)
+            helperVersion = $proxyVersion
+            sha256 = $hashes
+          } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $bundle 'manifest.json') -Encoding utf8NoBOM
+          $hashes.GetEnumerator() | ForEach-Object { "$($_.Value.ToLowerInvariant())  $($_.Key)" } |
+            Set-Content -LiteralPath (Join-Path $bundle 'SHA256SUMS.txt') -Encoding utf8NoBOM
+      - name: Validate PowerShell integration harness without creating a VM
+        shell: pwsh
+        run: |
+          $bundle = Join-Path $PWD 'dist/windows-pipe-policy'
+          $script = Join-Path $bundle 'Test-WindowsPipePolicy.ps1'
+          $tokens = $null
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile($script, [ref]$tokens, [ref]$errors)
+          if ($errors.Count -gt 0) { $errors | Out-String | Write-Error }
+          $report = Join-Path $env:RUNNER_TEMP 'pipe-policy-selftest'
+          pwsh -NoProfile -File $script -SelfTest -ReportDirectory $report
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item -LiteralPath (Join-Path $report 'report.json') -Destination (Join-Path $bundle 'ci-selftest.json')
+      - name: Upload Windows portable test bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: podman-windows-amd64-pipe-policy-${{ github.sha }}
+          path: dist/windows-pipe-policy/
+          if-no-files-found: error
+          retention-days: 30

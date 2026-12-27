@@ -309,6 +309,9 @@ func writeWslConf(dist string, user string) error {
 }
 
 func attemptFeatureInstall(reExec, admin bool) error {
+	if os.Getenv("PODMAN_MACHINE_NO_HOST_SETUP") == "1" {
+		return errors.New("automatic WSL feature installation disabled by PODMAN_MACHINE_NO_HOST_SETUP")
+	}
 	if !winVersionAtLeast(10, 0, 18362) {
 		return errors.New("your version of Windows does not support WSL. Update to Windows 10 Build 19041 or later")
 	} else if !winVersionAtLeast(10, 0, 19041) {

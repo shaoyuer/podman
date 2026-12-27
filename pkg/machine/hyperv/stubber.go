@@ -387,6 +387,9 @@ func checkCanCreate(checks permissionChecks, mounts int) error {
 // launchElevate attempts to automatically re-run the command as administrator
 // This is similar to how WSL handles elevation.
 func launchElevate(message string) error {
+	if os.Getenv("PODMAN_MACHINE_NO_HOST_SETUP") == "1" {
+		return errors.New("automatic Hyper-V elevation disabled by PODMAN_MACHINE_NO_HOST_SETUP")
+	}
 	if windows.MessageBox(message, "Podman Machine", false) != 1 {
 		return errors.New("elevation process cancelled by user. Please rerun the command as administrator")
 	}
