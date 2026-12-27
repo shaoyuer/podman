@@ -23,8 +23,9 @@ var setCmd = &cobra.Command{
 }
 
 var (
-	setFlags = SetFlags{}
-	setOpts  = define.SetOptions{}
+	setFlags       = SetFlags{}
+	setWindowsPipe windowsPipeFlags
+	setOpts        = define.SetOptions{}
 )
 
 type SetFlags struct {
@@ -43,6 +44,7 @@ func init() {
 		Parent:  machineCmd,
 	})
 	flags := setCmd.Flags()
+	setWindowsPipe.register(setCmd)
 
 	rootfulFlagName := "rootful"
 	flags.BoolVar(&setFlags.Rootful, rootfulFlagName, false, "Whether this machine should prefer rootful container execution")
@@ -89,6 +91,7 @@ func init() {
 }
 
 func setMachine(cmd *cobra.Command, args []string) error {
+	setOpts.WindowsPipe = setWindowsPipe.options(cmd)
 	vmName := defaultMachineName
 	if len(args) > 0 && len(args[0]) > 0 {
 		vmName = args[0]

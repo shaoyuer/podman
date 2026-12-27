@@ -37,6 +37,7 @@ var (
 	}
 
 	initOpts           = define.InitOptions{}
+	initWindowsPipe    windowsPipeFlags
 	initOptionalFlags  = InitOptionalFlags{}
 	defaultMachineName = define.DefaultMachineName
 	now                bool
@@ -59,6 +60,7 @@ func init() {
 		Parent:  machineCmd,
 	})
 	flags := initCmd.Flags()
+	initWindowsPipe.register(initCmd)
 	cfg := registry.PodmanConfig()
 
 	cpusFlagName := "cpus"
@@ -176,6 +178,10 @@ func init() {
 }
 
 func initMachine(cmd *cobra.Command, args []string) error {
+	initOpts.WindowsPipe = initWindowsPipe.options(cmd)
+	if _, err := initOpts.WindowsPipe.Apply(define.DefaultWindowsPipeConfig()); err != nil {
+		return err
+	}
 	initOpts.Name = defaultMachineName
 	if len(args) > 0 {
 		if len(args[0]) > maxMachineNameSize {

@@ -184,6 +184,16 @@ func (w WSLStubber) SetProviderAttrs(mc *vmconfigs.MachineConfig, opts define.Se
 }
 
 func (w WSLStubber) StartNetworking(mc *vmconfigs.MachineConfig, _ *gvproxy.GvproxyCommand) error {
+	// Reject private pipe conflicts before boot, as the Hyper-V provider does.
+	// The optional global alias is selected only when win-sshproxy starts.
+	pipeConfig := mc.WindowsPipeConfig()
+	pipeConfig.DockerCompatibility = false
+	if _, err := define.PlanWindowsPipes(pipeConfig, env.WithPodmanPrefix(mc.Name), func(name string, _ bool) bool {
+		return machine.PipeNameAvailable(name, machine.MachineNameWait)
+	}); err != nil {
+		return err
+	}
+
 	// Startup user-mode networking if enabled
 	if mc.WSLHypervisor.UserModeNetworking {
 		return startUserModeNetworking(mc)
@@ -216,9 +226,15 @@ func (w WSLStubber) PostStartNetworking(mc *vmconfigs.MachineConfig, noInfo bool
 		Rootful:        mc.HostUser.Rootful,
 		VMType:         w.VMType(),
 		Socket:         socket,
+		PipeConfig:     mc.WindowsPipeConfig(),
 	}
-	machine.LaunchWinProxy(winProxyOpts, noInfo)
-
+	if err := machine.LaunchWinProxy(winProxyOpts, noInfo); err != nil {
+		// Do not leave a booted distribution behind when the requested API
+		// forwarding cannot be established. The failed proxy has already
+		// been cleaned up by launchWinProxy.
+		dist := env.WithPodmanPrefix(mc.Name)
+		return errors.Join(err, stopUserModeNetworking(mc), stopAndWaitSystemd(dist), terminateDist(dist))
+	}
 	return nil
 }
 

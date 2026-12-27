@@ -4,6 +4,7 @@ package machine
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -24,26 +25,45 @@ func testNamedPipe(t *testing.T) (string, func() error) {
 	return pipeName, listener.Close
 }
 
-// A stale proxy is cleaned up when its state file has already supplied the PID.
-func TestCleanupStaleProxy(t *testing.T) {
-	pipeName, closePipe := testNamedPipe(t)
-	cleaned := false
-	err := cleanupStaleProxy(pipeName, uint32(os.Getpid()), func() error {
-		cleaned = true
-		return closePipe()
-	})
-
+func TestCleanupStaleGVProxyFailsWithoutPIDFile(t *testing.T) {
+	dir, err := os.MkdirTemp("", "pm")
 	require.NoError(t, err)
-	require.True(t, cleaned)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+
+	socket := &define.VMFile{Path: filepath.Join(dir, "api.sock")}
+	listener, err := net.Listen("unix", socket.GetPath())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
+
+	pidFile := define.VMFile{Path: filepath.Join(dir, "missing.pid")}
+	err = CleanupStaleGVProxy(socket, pidFile)
+	require.ErrorContains(t, err, "reading gvproxy PID file")
 }
 
-func TestCleanupStaleGVProxyFailsWithoutPIDFile(t *testing.T) {
-	pipeName, closePipe := testNamedPipe(t)
-	defer func() { _ = closePipe() }()
-
+func TestCleanupStaleGVProxyIgnoresUnrelatedPipe(t *testing.T) {
+	pipeName, _ := testNamedPipe(t)
+	socket := &define.VMFile{Path: filepath.Join(t.TempDir(), "missing.sock")}
 	pidFile := define.VMFile{Path: filepath.Join(t.TempDir(), "missing.pid")}
-	err := CleanupStaleGVProxy(pipeName, pidFile)
-	require.ErrorContains(t, err, "reading gvproxy PID file")
+	require.NoError(t, CleanupStaleGVProxy(socket, pidFile))
+	require.False(t, PipeNameAvailable(pipeName, 0))
+}
+
+func TestWindowsForwardingEndpointsSocketOnly(t *testing.T) {
+	socket := &define.VMFile{Path: filepath.Join(t.TempDir(), "api.sock")}
+	endpoints, primary, state, err := WindowsForwardingEndpoints(define.WindowsPipeConfig{}, "test", socket)
+	require.NoError(t, err)
+	require.Len(t, endpoints, 1)
+	require.Contains(t, endpoints[0], "unix://")
+	require.Equal(t, socket.GetPath(), primary)
+	require.Equal(t, MachineSocketOnly, state)
+}
+
+func TestWindowsForwardingEndpointsPrivateConflict(t *testing.T) {
+	pipeName, _ := testNamedPipe(t)
+	socket := &define.VMFile{Path: filepath.Join(t.TempDir(), "api.sock")}
+	cfg := define.WindowsPipeConfig{NamedPipe: true, NamedPipeName: pipeName}
+	_, _, _, err := WindowsForwardingEndpoints(cfg, "test", socket)
+	require.ErrorContains(t, err, "is in use")
 }
 
 // CreateNewItemWithPowerShell creates a new item using PowerShell.

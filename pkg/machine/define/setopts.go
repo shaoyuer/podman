@@ -9,5 +9,6 @@ type SetOptions struct {
 	Rootful            *bool
 	UserModeNetworking *bool
 	USBs               *[]string
+	WindowsPipe        WindowsPipeOptions
 	ImportNativeCA     *bool
 }

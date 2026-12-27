@@ -49,6 +49,16 @@ func NewMachineConfig(opts define.InitOptions, dirs *define.MachineDirs, sshIden
 	mc.dirs = dirs
 	mc.lock = machineLock
 
+	if define.SupportsWindowsPipes(vmtype) {
+		pipeConfig, err := opts.WindowsPipe.Apply(define.DefaultWindowsPipeConfig())
+		if err != nil {
+			return nil, err
+		}
+		mc.WindowsPipe = &pipeConfig
+	} else if opts.WindowsPipe.Changed() {
+		return nil, fmt.Errorf("Windows named pipe settings are not supported for %s machines", vmtype)
+	}
+
 	// Assign Dirs
 	cf, err := define.NewMachineFile(filepath.Join(dirs.ConfigDir.GetPath(), fmt.Sprintf("%s.json", opts.Name)), nil)
 	if err != nil {
@@ -300,7 +310,7 @@ func (mc *MachineConfig) IsFirstBoot() bool {
 
 func (mc *MachineConfig) ConnectionInfo(_ define.VMType) (*define.VMFile, *define.VMFile, error) {
 	socket, err := mc.APISocket()
-	return socket, getPipe(mc.Name), err
+	return socket, getPipe(mc), err
 }
 
 // LoadMachineByName returns a machine config based on the vm name and provider
@@ -380,4 +390,12 @@ func LoadMachinesInDir(dirs *define.MachineDirs) (map[string]*MachineConfig, err
 		return nil, err
 	}
 	return mcs, nil
+}
+
+// WindowsPipeConfig also supplies defaults for machines created before these settings existed.
+func (mc *MachineConfig) WindowsPipeConfig() define.WindowsPipeConfig {
+	if mc.WindowsPipe != nil {
+		return *mc.WindowsPipe
+	}
+	return define.DefaultWindowsPipeConfig()
 }

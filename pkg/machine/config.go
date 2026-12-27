@@ -119,6 +119,7 @@ type InspectInfo struct {
 	UserModeNetworking bool
 	Rootful            bool
 	Rosetta            bool
+	WindowsPipe        *define.WindowsPipeConfig `json:",omitempty"`
 }
 
 type InternalInspectInfo struct {
@@ -153,6 +154,8 @@ const (
 	NotInstalled
 	MachineLocal
 	DockerGlobal
+	DockerCompatibilityDisabled
+	MachineSocketOnly
 )
 
 func dialSocket(socket string, timeout time.Duration) (net.Conn, error) {

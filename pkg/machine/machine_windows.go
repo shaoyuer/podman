@@ -28,7 +28,7 @@ import (
 
 const (
 	NamedPipePrefix = "npipe:////./pipe/"
-	GlobalNamedPipe = "docker_engine"
+	GlobalNamedPipe = define.DockerGlobalPipeName
 	winSSHProxy     = "win-sshproxy.exe"
 	winSSHProxyTid  = "win-sshproxy.tid"
 	rootfulSock     = "/run/podman/podman.sock"
@@ -49,6 +49,7 @@ type WinProxyOpts struct {
 	Rootful        bool
 	VMType         define.VMType
 	Socket         *define.VMFile
+	PipeConfig     define.WindowsPipeConfig
 }
 
 func GetProcessState(pid int) (active bool, exitCode int) {
@@ -58,6 +59,8 @@ func GetProcessState(pid int) (active bool, exitCode int) {
 		logrus.Debugf("Error retrieving process %d: %v", pid, err)
 		return false, int(syscall.ERROR_PROC_NOT_FOUND)
 	}
+
+	defer syscall.CloseHandle(handle)
 
 	var code uint32
 	if err := syscall.GetExitCodeProcess(handle, &code); err != nil {
@@ -83,18 +86,21 @@ func PipeNameAvailable(pipeName string, maxWait time.Duration) bool {
 }
 
 func WaitPipeExists(pipeName string, retries int, checkFailure func() error) error {
+	return waitProxyEndpoint(`\\.\pipe\`+pipeName, retries, checkFailure)
+}
+
+func waitProxyEndpoint(path string, retries int, checkFailure func() error) error {
 	var err error
 	for range retries {
-		err = fileutils.Exists(`\\.\pipe\` + pipeName)
-		if err == nil {
-			break
-		}
 		if fail := checkFailure(); fail != nil {
 			return fail
 		}
+		err = fileutils.Exists(path)
+		if err == nil {
+			return nil
+		}
 		time.Sleep(250 * time.Millisecond)
 	}
-
 	return err
 }
 
@@ -103,102 +109,146 @@ func DialNamedPipe(ctx context.Context, path string) (net.Conn, error) {
 	return winio.DialPipeContext(ctx, path)
 }
 
-func cleanupStaleProxy(pipeName string, recordedPID uint32, cleanup func() error) error {
-	if err := cleanup(); err != nil {
-		return fmt.Errorf("cleaning up stale proxy process %d: %w", recordedPID, err)
+// A machine-specific Unix socket exists independently of named pipe settings.
+// A private pipe name can be shared with unrelated software; its existence
+// alone is not sufficient evidence that a recorded proxy should be stopped.
+func apiSocketListening(socket *define.VMFile) bool {
+	conn, err := net.DialTimeout("unix", socket.GetPath(), 250*time.Millisecond)
+	if err != nil {
+		return false
 	}
-	if !PipeNameAvailable(pipeName, MachineNameWait) {
-		return fmt.Errorf("named pipe %q is still in use after cleaning up stale proxy process %d", pipeName, recordedPID)
+	_ = conn.Close()
+	return true
+}
+
+func verifyProxyProcess(pid uint32, executable string) error {
+	handle, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(handle)
+	buf := make([]uint16, 32768)
+	size := uint32(len(buf))
+	if err := windows.QueryFullProcessImageName(handle, 0, &buf[0], &size); err != nil {
+		return err
+	}
+	if !strings.EqualFold(filepath.Base(windows.UTF16ToString(buf[:size])), executable) {
+		return fmt.Errorf("PID %d does not belong to %s", pid, executable)
 	}
 	return nil
 }
 
-// CleanupStaleGVProxy stops a gvproxy process left behind by an externally
-// stopped VM when its named pipe and PID file still exist.
-func CleanupStaleGVProxy(pipeName string, pidFile define.VMFile) error {
-	if PipeNameAvailable(pipeName, 0) {
+// CleanupStaleGVProxy recovers the host forwarder of an externally stopped VM.
+func CleanupStaleGVProxy(socket *define.VMFile, pidFile define.VMFile) error {
+	if !apiSocketListening(socket) {
 		return nil
 	}
-
 	pid, err := pidFile.ReadPIDFrom()
 	if err != nil {
-		return fmt.Errorf("reading gvproxy PID file while named pipe %q is in use: %w", pipeName, err)
+		return fmt.Errorf("reading gvproxy PID file while machine API socket is in use: %w", err)
 	}
-	// Accept proxy PIDs from 1 through 2^32-1 (4,294,967,295) to avoid truncation or invalidation during conversion.
 	if pid <= 0 || uint64(pid) > uint64(math.MaxUint32) {
-		return fmt.Errorf("invalid gvproxy PID %d while named pipe %q is in use", pid, pipeName)
+		return fmt.Errorf("invalid gvproxy PID %d", pid)
 	}
-
-	return cleanupStaleProxy(pipeName, uint32(pid), func() error {
-		return cleanupGVProxy(pid, pidFile)
-	})
+	if err := verifyProxyProcess(uint32(pid), ForwarderBinaryName+".exe"); err != nil {
+		return fmt.Errorf("verifying gvproxy process: %w", err)
+	}
+	if err := cleanupGVProxy(pid, pidFile); err != nil {
+		return err
+	}
+	if apiSocketListening(socket) {
+		return fmt.Errorf("machine API socket %q is still in use", socket.GetPath())
+	}
+	return nil
 }
 
-// CleanupStaleWinProxy stops a win-sshproxy process left behind by an
-// externally stopped WSL VM when its named pipe and PID/TID file still exist.
-func CleanupStaleWinProxy(name string, vmtype define.VMType) error {
-	pipeName := env.WithPodmanPrefix(name)
-	if PipeNameAvailable(pipeName, 0) {
+// CleanupStaleWinProxy recovers the API forwarder of an externally stopped WSL VM.
+func CleanupStaleWinProxy(name string, vmtype define.VMType, socket *define.VMFile) error {
+	if !apiSocketListening(socket) {
 		return nil
 	}
-
 	pid, tid, tidFile, err := readWinProxyTid(name, vmtype)
 	if err != nil {
-		return fmt.Errorf("reading win-sshproxy state while named pipe %q is in use: %w", pipeName, err)
+		return fmt.Errorf("reading win-sshproxy state while machine API socket is in use: %w", err)
 	}
 	if pid == 0 || tid == 0 {
-		return fmt.Errorf("invalid win-sshproxy state %d:%d while named pipe %q is in use", pid, tid, pipeName)
+		return fmt.Errorf("invalid win-sshproxy state %d:%d", pid, tid)
 	}
-
-	return cleanupStaleProxy(pipeName, pid, func() error {
-		return stopWinProxy(pid, tid, tidFile)
-	})
+	if err := verifyProxyProcess(pid, winSSHProxy); err != nil {
+		return fmt.Errorf("verifying win-sshproxy process: %w", err)
+	}
+	if err := stopWinProxy(pid, tid, tidFile); err != nil {
+		return err
+	}
+	if apiSocketListening(socket) {
+		return fmt.Errorf("machine API socket %q is still in use", socket.GetPath())
+	}
+	return nil
 }
 
-func LaunchWinProxy(opts WinProxyOpts, noInfo bool) {
-	globalName, pipeName, err := launchWinProxy(opts)
-	if !noInfo {
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "API forwarding for Docker API clients is not available due to the following startup failures.")
-			fmt.Fprintf(os.Stderr, "\t%v\n", err)
-			fmt.Fprintln(os.Stderr, "\nPodman clients are still able to connect.")
-		} else {
-			fmt.Printf("API forwarding listening on: %s\n", pipeName)
-			if globalName {
-				fmt.Printf("\nDocker API clients default to this address. You do not need to set DOCKER_HOST.\n")
-			} else {
-				fmt.Printf("\nAnother process was listening on the default Docker API pipe address.\n")
-				fmt.Printf("You can still connect Docker API clients by setting DOCKER HOST using the\n")
-				fmt.Printf("following powershell command in your terminal session:\n")
-				fmt.Printf("\n\t$Env:DOCKER_HOST = '%s'\n", pipeName)
-				fmt.Printf("\nOr in a classic CMD prompt:\n")
-				fmt.Printf("\n\tset DOCKER_HOST=%s\n", pipeName)
-				fmt.Printf("\nAlternatively, terminate the other process and restart podman machine.\n")
-			}
+// WindowsForwardingEndpoints is the common endpoint selection for both WSL
+// and Hyper-V. The final endpoint is always the machine Unix socket.
+func WindowsForwardingEndpoints(cfg define.WindowsPipeConfig, name string, socket *define.VMFile) ([]string, string, APIForwardingState, error) {
+	plan, err := define.PlanWindowsPipes(cfg, env.WithPodmanPrefix(name), func(name string, global bool) bool {
+		if global {
+			return PipeNameAvailable(name, GlobalNameWait)
+		}
+		return PipeNameAvailable(name, MachineNameWait)
+	})
+	if err != nil {
+		return nil, "", NoForwarding, err
+	}
+	hostURL, err := sockets.ToUnixURL(socket)
+	if err != nil {
+		return nil, "", NoForwarding, err
+	}
+	var endpoints []string
+	primary := socket.GetPath()
+	state := MachineSocketOnly
+	if plan.MachinePipe != "" {
+		primary = NamedPipePrefix + plan.MachinePipe
+		endpoints = append(endpoints, primary)
+		state = DockerCompatibilityDisabled
+		if cfg.DockerCompatibility {
+			state = MachineLocal
 		}
 	}
+	if plan.DockerGlobal {
+		primary = NamedPipePrefix + GlobalNamedPipe
+		endpoints = append(endpoints, primary)
+		state = DockerGlobal
+	}
+	endpoints = append(endpoints, hostURL.String())
+	return endpoints, primary, state, nil
 }
 
-func launchWinProxy(opts WinProxyOpts) (bool, string, error) {
-	machinePipe := env.WithPodmanPrefix(opts.Name)
-	if !PipeNameAvailable(machinePipe, MachineNameWait) {
-		return false, "", fmt.Errorf("could not start api proxy since expected pipe is not available: %s (an existing proxy process like win-sshproxy or gvproxy may still be running from a previous machine session; try terminating it and retrying)", machinePipe)
+func LaunchWinProxy(opts WinProxyOpts, noInfo bool) error {
+	state, endpoint, err := launchWinProxy(opts)
+	if err != nil {
+		return fmt.Errorf("starting API forwarding: %w", err)
 	}
+	WaitAPIAndPrintInfo(state, opts.Name, "", endpoint, noInfo, opts.Rootful)
+	return nil
+}
 
-	globalName := PipeNameAvailable(GlobalNamedPipe, GlobalNameWait)
+func launchWinProxy(opts WinProxyOpts) (APIForwardingState, string, error) {
+	endpoints, primary, state, err := WindowsForwardingEndpoints(opts.PipeConfig, opts.Name, opts.Socket)
+	if err != nil {
+		return NoForwarding, "", err
+	}
 
 	cfg, err := config.Default()
 	if err != nil {
-		return globalName, "", err
+		return NoForwarding, "", err
 	}
 	command, err := cfg.FindHelperBinary(winSSHProxy, false)
 	if err != nil {
-		return globalName, "", err
+		return NoForwarding, "", err
 	}
 
 	stateDir, err := GetWinProxyStateDir(opts.Name, opts.VMType)
 	if err != nil {
-		return globalName, "", err
+		return NoForwarding, "", err
 	}
 
 	destSock := rootlessSock
@@ -210,18 +260,10 @@ func launchWinProxy(opts WinProxyOpts) (bool, string, error) {
 	}
 
 	dest := fmt.Sprintf("ssh://%s@localhost:%d%s", forwardUser, opts.Port, destSock)
-	args := []string{opts.Name, stateDir, NamedPipePrefix + machinePipe, dest, opts.IdentityPath}
-	waitPipe := machinePipe
-	if globalName {
-		args = append(args, NamedPipePrefix+GlobalNamedPipe, dest, opts.IdentityPath)
-		waitPipe = GlobalNamedPipe
+	args := []string{opts.Name, stateDir}
+	for _, endpoint := range endpoints {
+		args = append(args, endpoint, dest, opts.IdentityPath)
 	}
-
-	hostURL, err := sockets.ToUnixURL(opts.Socket)
-	if err != nil {
-		return false, "", err
-	}
-	args = append(args, hostURL.String(), dest, opts.IdentityPath)
 
 	cmd := exec.Command(command, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{
@@ -229,17 +271,32 @@ func launchWinProxy(opts WinProxyOpts) (bool, string, error) {
 	}
 	logrus.Debugf("winssh command: %s %v", command, args)
 	if err := cmd.Start(); err != nil {
-		return globalName, "", err
+		return NoForwarding, "", err
 	}
 
-	return globalName, NamedPipePrefix + waitPipe, WaitPipeExists(waitPipe, 80, func() error {
+	checkFailure := func() error {
 		active, exitCode := GetProcessState(cmd.Process.Pid)
 		if !active {
 			return fmt.Errorf("win-sshproxy.exe failed to start, exit code: %d (see windows event logs)", exitCode)
 		}
-
 		return nil
-	})
+	}
+	// Wait for every requested endpoint, including the Unix socket when both
+	// named pipes are disabled.
+	for _, endpoint := range endpoints {
+		if pipe, ok := strings.CutPrefix(endpoint, NamedPipePrefix); ok {
+			err = WaitPipeExists(pipe, 80, checkFailure)
+		} else {
+			err = waitProxyEndpoint(opts.Socket.GetPath(), 80, checkFailure)
+		}
+		if err != nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			return NoForwarding, "", err
+		}
+	}
+	_ = cmd.Process.Release()
+	return state, primary, nil
 }
 
 func StopWinProxy(name string, vmtype define.VMType) error {

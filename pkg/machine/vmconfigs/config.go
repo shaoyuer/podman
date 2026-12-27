@@ -56,6 +56,8 @@ type MachineConfig struct {
 	Ansible *AnsibleConfig
 
 	ImportNativeCA bool
+
+	WindowsPipe *define.WindowsPipeConfig `json:",omitempty"`
 }
 
 type VMProvider interface { //nolint:interfacebloat

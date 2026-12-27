@@ -833,6 +833,27 @@ func Set(mc *vmconfigs.MachineConfig, mp vmconfigs.VMProvider, opts machineDefin
 		return fmt.Errorf("reload config: %w", err)
 	}
 
+	if opts.WindowsPipe.Changed() {
+		if !machineDefine.SupportsWindowsPipes(mp.VMType()) {
+			return fmt.Errorf("Windows named pipe settings are not supported for %s machines", mp.VMType())
+		}
+		state, err := mp.State(mc, false)
+		if err != nil {
+			return err
+		}
+		if state != machineDefine.Stopped {
+			return fmt.Errorf("stop the machine before changing Windows named pipe settings")
+		}
+		cfg, err := opts.WindowsPipe.Apply(mc.WindowsPipeConfig())
+		if err != nil {
+			return err
+		}
+		if err := cleanupStaleHostForwarder(mc, mp); err != nil {
+			return err
+		}
+		mc.WindowsPipe = &cfg
+	}
+
 	if opts.CPUs != nil {
 		mc.Resources.CPUs = *opts.CPUs
 	}

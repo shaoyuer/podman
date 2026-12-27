@@ -46,6 +46,10 @@ func WaitAPIAndPrintInfo(forwardState APIForwardingState, name, helper, forwardS
 
 	if !noInfo {
 		fmt.Printf("API forwarding listening on: %s\n", forwardSock)
+		if forwardState == MachineSocketOnly {
+			fmt.Print("No Windows named pipe is available. Podman SSH connections remain available.\n\n")
+			return
+		}
 		if forwardState == DockerGlobal {
 			fmt.Printf("Docker API clients default to this address. You do not need to set DOCKER_HOST.\n\n")
 		} else {
@@ -68,6 +72,8 @@ address can't be used by podman. `
 `
 					fmt.Printf(fmtString, helper, suffix)
 				}
+			case DockerCompatibilityDisabled:
+				fmt.Print("\nThe global Docker API pipe is disabled for this machine.\n")
 			case MachineLocal:
 				fmt.Printf("\nAnother process was listening on the default Docker API socket address.\n")
 			case ClaimUnsupported:

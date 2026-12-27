@@ -11,6 +11,7 @@ import (
 	"go.podman.io/podman/v6/cmd/podman/registry"
 	"go.podman.io/podman/v6/cmd/podman/utils"
 	"go.podman.io/podman/v6/pkg/machine"
+	"go.podman.io/podman/v6/pkg/machine/define"
 	"go.podman.io/podman/v6/pkg/machine/env"
 	"go.podman.io/podman/v6/pkg/machine/shim"
 )
@@ -95,6 +96,11 @@ func inspect(cmd *cobra.Command, args []string) error {
 			Rosetta:            rosetta,
 		}
 
+		if define.SupportsWindowsPipes(vmProvider.VMType()) {
+			cfg := mc.WindowsPipeConfig()
+			cfg.NamedPipeName = cfg.EffectiveName(env.WithPodmanPrefix(mc.Name))
+			ii.WindowsPipe = &cfg
+		}
 		vms = append(vms, ii)
 	}
 

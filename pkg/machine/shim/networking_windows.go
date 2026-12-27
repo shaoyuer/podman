@@ -8,7 +8,6 @@ import (
 	"go.podman.io/podman/v6/pkg/machine"
 	"go.podman.io/podman/v6/pkg/machine/define"
 	"go.podman.io/podman/v6/pkg/machine/env"
-	sc "go.podman.io/podman/v6/pkg/machine/sockets"
 	"go.podman.io/podman/v6/pkg/machine/vmconfigs"
 	"golang.org/x/sys/windows"
 )
@@ -26,8 +25,12 @@ func setGvproxyProcessAttributes(c *exec.Cmd) {
 }
 
 func cleanupStaleHostForwarder(mc *vmconfigs.MachineConfig, provider vmconfigs.VMProvider) error {
+	socket, err := mc.APISocket()
+	if err != nil {
+		return err
+	}
 	if provider.VMType() == define.WSLVirt {
-		if err := machine.CleanupStaleWinProxy(mc.Name, provider.VMType()); err != nil {
+		if err := machine.CleanupStaleWinProxy(mc.Name, provider.VMType(), socket); err != nil {
 			return fmt.Errorf("could not recover api proxy for %s: %w", env.WithPodmanPrefix(mc.Name), err)
 		}
 		return nil
@@ -45,36 +48,16 @@ func cleanupStaleHostForwarder(mc *vmconfigs.MachineConfig, provider vmconfigs.V
 		return err
 	}
 
-	pipeName := env.WithPodmanPrefix(mc.Name)
-	if err := machine.CleanupStaleGVProxy(pipeName, *pidFile); err != nil {
-		return fmt.Errorf("could not recover api proxy for %s: %w", pipeName, err)
+	if err := machine.CleanupStaleGVProxy(socket, *pidFile); err != nil {
+		return fmt.Errorf("could not recover api proxy for %s: %w", mc.Name, err)
 	}
 	return nil
 }
 
 func setupMachineSockets(mc *vmconfigs.MachineConfig, _ *define.MachineDirs) ([]string, string, machine.APIForwardingState, error) {
-	machinePipe := env.WithPodmanPrefix(mc.Name)
-	if !machine.PipeNameAvailable(machinePipe, machine.MachineNameWait) {
-		return nil, "", 0, fmt.Errorf("could not start api proxy since expected pipe is not available: %s", machinePipe)
-	}
-	sockets := []string{machine.NamedPipePrefix + machinePipe}
-	state := machine.MachineLocal
-
-	if machine.PipeNameAvailable(machine.GlobalNamedPipe, machine.GlobalNameWait) {
-		sockets = append(sockets, machine.NamedPipePrefix+machine.GlobalNamedPipe)
-		state = machine.DockerGlobal
-	}
-
 	hostSocket, err := mc.APISocket()
 	if err != nil {
-		return nil, "", 0, err
+		return nil, "", machine.NoForwarding, err
 	}
-
-	hostURL, err := sc.ToUnixURL(hostSocket)
-	if err != nil {
-		return nil, "", 0, err
-	}
-	sockets = append(sockets, hostURL.String())
-
-	return sockets, sockets[len(sockets)-2], state, nil
+	return machine.WindowsForwardingEndpoints(mc.WindowsPipeConfig(), mc.Name, hostSocket)
 }
