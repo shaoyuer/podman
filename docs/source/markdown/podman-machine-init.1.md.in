@@ -63,6 +63,8 @@ Number of CPUs.
 
 Size of the disk for the guest VM in GiB.
 
+@@option docker-compatibility
+
 #### **--help**
 
 Print usage statement.
@@ -91,6 +93,10 @@ as the host OS. The default value is `false`.
 #### **--memory**, **-m**=*number*
 
 Memory (in MiB). Note: 1024MiB = 1GiB.
+
+@@option named-pipe
+
+@@option named-pipe-name
 
 #### **--now**
 

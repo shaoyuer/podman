@@ -208,9 +208,13 @@ issues with non-podman clients, you can switch using the following command:
 
         podman machine set --rootful
 
-API forwarding listening on: npipe:////./pipe/docker_engine
+API forwarding listening on: npipe:////./pipe/podman-machine-default
 
-Docker API clients default to this address. You do not need to set DOCKER_HOST.
+The global Docker API pipe is disabled for this machine.
+You can connect Docker API clients by setting DOCKER_HOST using the
+following command in your terminal session:
+
+        $Env:DOCKER_HOST="npipe:////./pipe/podman-machine-default"
 Machine "podman-machine-default" started successfully
 ```
 
@@ -279,38 +283,37 @@ As with Linux, to stop, run:
 Using API Forwarding
 --------------------
 
-API forwarding allows Docker API tools and clients to use Podman as if it was
-Docker. Provided there is no other service listening on the Docker API pipe;
-no special settings will be required.
+API forwarding allows Docker API tools and clients to use Podman. The machine
+specific named pipe is enabled by default, but the shared `docker_engine`
+pipe is opt-in so that Podman and Docker Desktop can coexist. Both WSL and
+Hyper-V use the same settings.
+
+To connect a Docker CLI without switching its selected context, specify the
+machine pipe for an individual command:
 
 ```powershell
-PS C:\Users\User> docker run -it fedora echo "Hello Podman!"
-Hello Podman!
+docker --host npipe:////./pipe/podman-machine-default version
 ```
 
-Otherwise, after starting the machine, you will be notified of an environment
-variable you can set for tools to point to podman. Alternatively, you can shut
-down both the conflicting service and podman, then finally run `podman machine
-start` to restart, which should grab the Docker API address.
+The three settings are independent. For example, to use a custom machine
+pipe and never claim the shared pipe:
 
 ```powershell
-Another process was listening on the default Docker API pipe address.
-You can still connect Docker API clients by setting DOCKER HOST using the
-following PowerShell command in your terminal session:
-
-        $Env:DOCKER_HOST = 'npipe:////./pipe/podman-machine-default'
-
-Or in a classic CMD prompt:
-
-        set DOCKER_HOST=npipe:////./pipe/podman-machine-default
-
-Alternatively, terminate the other process and restart podman machine.
-Machine "podman-machine-default" started successfully
-
-PS C:\Users\User> $Env:DOCKER_HOST = 'npipe:////./pipe/podman-machine-default'
-PS C:\Users\User>.\docker.exe version --format '{{(index .Server.Components 0).Name}}'
-Podman Engine
+podman machine stop
+podman machine set --named-pipe=true --named-pipe-name=podman-work --docker-compatibility=false
+podman machine start
+docker --host npipe:////./pipe/podman-work version
 ```
+
+To disable both named pipes, set `--named-pipe=false` and
+`--docker-compatibility=false` while the machine is stopped. Podman SSH
+connections and the host Unix API socket remain available. The Docker CLI
+does not support Windows Unix sockets.
+
+To explicitly request the traditional Docker alias, set
+`--docker-compatibility=true` on a stopped machine. Podman will only try to
+claim it if it is free; it does not stop the existing listener. This does not
+change the Docker-compatible guest API or Docker context configuration.
 
 Rootful & Rootless
 ------------------
