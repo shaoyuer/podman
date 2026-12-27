@@ -67,11 +67,13 @@ keep all three executables alongside each other:
 
 - `podman.exe` (built from this fork)
 - `gvproxy.exe` and `win-sshproxy.exe` (upstream helper release matching go.mod)
-- `Test-WindowsPipePolicy.ps1`, `README.md`, `manifest.json`, `SHA256SUMS.txt`
+- `Test-WindowsPipePolicy.ps1`, `Initialize-DisposableHyperVGuest.ps1`, `README.md`, `manifest.json`, `SHA256SUMS.txt`
 
 The harness verifies the three executable hashes against the manifest when
 present. The CI self-test checks real isolated Machine paths and connections,
-pipe enumeration and pipe process identification without creating a VM.
+pipe enumeration and repeat owner identification, default report filtering,
+UTF-16LE WSL output decoding, read-only inventory shape, and container state
+comparison without creating a VM.
 GitHub artifacts are retained for 30 days; downloading may require sign-in.
 
 Run in a **non-elevated PowerShell 7** terminal. No MSI, PATH edit, execution
@@ -110,14 +112,33 @@ VM names. The test does not prepare the host, elevate, change group membership,
 or install WSL features. The fork honors `PODMAN_MACHINE_NO_HOST_SETUP=1` to
 disable automatic feature installation and elevation. In particular, do not
 run `hyperv-prep` against an existing Podman setup just to make this test pass;
-use a separate prepared test host if needed.
+use a separate prepared test host if needed. The nested guest workflow below
+allows that without preparing the physical workstation.
 
 The default coexistence suite exercises the private-only, no-pipe, occupied
 private name, rename, reset-to-default and optional external-stop recovery
 cases. It checks the private pipe's server PID and executable and the Podman
-API, local Unix socket and explicit isolated SSH connection. It records
-Docker context and Podman config hashes and observes the protected Docker
-pipes and explicit desktop-linux server version before and afterward.
+API, local Unix socket and explicit isolated SSH connection. The occupied-pipe
+case checks the same synthetic listener's server PID before and after the
+expected startup failure. Before/after inventories include:
+
+- Docker context/config hashes, protected Docker and configured Podman pipe
+  owners, plus the full HVSock service registry **fingerprint** (not its values).
+- Local desktop-linux API, only after verifying its context points to a known
+  local named pipe. Container IDs, states, start/finish timestamps and restart
+  counts are read using explicit local read-only `ps` and `inspect` requests.
+- Registered WSL distribution GUID/version and observed running state, and
+  Hyper-V VM GUID/state. Names of unrelated distributions/VMs are omitted.
+- Existing local Podman machine name, VM identity and state. For already-running
+  machines, the harness attempts a read-only container inventory using the
+  machine's configured rootful/rootless mode and its known loopback SSH port
+  and key through an isolated portable client. No implicit/default or remote
+  connection is queried and stopped machines are not started. SSH can activate
+  the machine's on-demand API service. The other privilege mode is not queried.
+
+Observations unavailable at baseline are explicit SKIPs; if an observed
+inventory changes or becomes unobservable, the test fails. These are sampled
+observations, not proof of uninterrupted operation or unchanged container data.
 Reading a protected pipe owner opens and immediately closes a client handle,
 without sending an API request. If rights prevent obtaining the owner, the
 report only compares presence. Concurrent changes by other applications are
@@ -143,13 +164,90 @@ blindly unregistering a distro, terminating a proxy or deleting an attached
 VHD. Cleanup after an interrupted process may require manual inspection.
 
 Reports appear in a new `pipe-policy-report-<id>` directory, or use
-`-ReportDirectory <new-directory>`. The JSON includes the commit, check results,
-pipe snapshots, observable owner PIDs, hashes (not configuration contents),
-and bounded command diagnostics. Review it for local paths or other information
-before sharing. Exit codes: 0 = requested tests passed (or preflight/self-test
+`-ReportDirectory <new-directory>`. Schema version 2 includes the commit, check
+results, filtered pipe snapshots, observable owner PIDs, VM/container
+inventories, hashes (not configuration contents), and bounded diagnostics.
+Only the explicitly selected Docker endpoints, configured Podman pipes, and
+unique current test names are included in the default `pipes` arrays; an
+explicit `-IncludeAllPipes` enables full raw enumeration for local diagnosis.
+Inventory command diagnostics omit actual SSH identities, URLs and unrelated
+names. Review the report for local paths or other information before sharing. Exit codes: 0 = requested tests passed (or preflight/self-test
 completed), 1 = failed assertion or cleanup, 2 = a requested provider was
 skipped. Optional global and crash scenarios do not make the default suite
 incomplete.
+
+## Hyper-V testing without preparing the physical workstation
+
+Windows requires host-side registry registration for Hyper-V Socket services.
+Podman's Hyper-V provider uses these services for networking and guest-ready
+notification. There is no supported per-user registration substitute. Do not
+reuse another application's service GUID, spoof registry entries, or change
+the workstation's HVSock permissions. The normal preflight remains fail-closed.
+
+Use a **dedicated disposable Windows VM** with nested Hyper-V. The outer Windows
+host only manages this VM; the inner Windows guest is the actual host for the
+Podman Hyper-V VM. The guest's HKEY_LOCAL_MACHINE/group membership are separate
+from the physical workstation's. This exercises the real Hyper-V provider and
+Windows pipe namespace, not a mock; it does not prove native Hyper-V Podman
+coexistence on the outer workstation. For same-namespace coexistence coverage,
+a separately prepared test host with Docker Desktop and the necessary persistent
+Podman HVSock services is still required.
+
+1. Create a new, dedicated Windows 11 Pro/Enterprise or Windows Server guest.
+   Use a valid Windows installation/licence and a local account with admin
+   rights for initial setup. Size it to run another VM (for example 4 vCPUs,
+   8 GiB RAM and adequate disk space). Do not use the Docker Desktop VM or an
+   existing production VM. AMD Ryzen/EPYC nested virtualization requires
+   Windows 11/Server 2022 or later on the outer host and VM configuration
+   version 9.3 or later; Intel requirements differ. See Microsoft's
+   [nested virtualization instructions](https://learn.microsoft.com/en-us/windows-server/virtualization/hyper-v/enable-nested-virtualization).
+2. With only the **new guest powered off**, expose its virtualization extensions
+   on the outer host. This changes that VM's processor configuration only,
+   not the outer host's global Hyper-V settings. Example; replace the name with
+   the dedicated VM you created:
+
+       Get-VM -Name 'Podman-HyperV-Test'
+       Set-VMProcessor -VMName 'Podman-HyperV-Test' -ExposeVirtualizationExtensions $true
+
+   Start that guest and enable Hyper-V **inside it**. Reboot the guest as
+   required, install PowerShell 7 inside it, and ensure internet access for
+   the machine image. The test tool does not install features on either host.
+3. Copy the complete extracted CI bundle into the guest. Inside the guest,
+   from an elevated PowerShell 7 session of the same guest user who will run
+   tests, supply the guest's actual computer name (not the outer host name):
+
+       .\Initialize-DisposableHyperVGuest.ps1 -ExpectedComputerName 'PODMAN-TEST' -ConfirmDisposableGuest -WhatIf
+       .\Initialize-DisposableHyperVGuest.ps1 -ExpectedComputerName 'PODMAN-TEST' -ConfirmDisposableGuest
+
+   The script verifies guest model, computer name, explicit acknowledgement,
+   empty Hyper-V inventory, absence of running Docker/Podman and existing
+   machine configurations, and the binary manifest. It invokes
+   "podman system hyperv-prep --mounts=0" only inside that guest to prepare
+   persistent Network/Events HVSock services and group membership. It never
+   removes existing services, enables Windows features or modifies the
+   outer workstation. The VM-model check is a guard against accidents, not
+   a proof of disposability; never use an important Windows guest.
+4. Sign out and back in to the guest so group membership takes effect. In a
+   **non-elevated PowerShell 7 terminal inside the guest**, run:
+
+       .\Test-WindowsPipePolicy.ps1 -Provider hyperv -RequireHyperVGuest
+       .\Test-WindowsPipePolicy.ps1 -Run -Provider hyperv -RequireHyperVGuest
+
+   The extra guard refuses a non-Hyper-V guest. Once the ordinary test passes,
+   on that disposable guest with no Docker/Podman environment you can also
+   exercise crash recovery and both global alias combinations:
+
+       .\Test-WindowsPipePolicy.ps1 -Run -Provider hyperv -RequireHyperVGuest -CrashRecovery -TestGlobalAliasOnIsolatedHost
+
+   Keep the guest report separate from the outer workstation's WSL report.
+   Delete the disposable guest when no longer needed through your normal
+   Hyper-V management workflow. Never run the guest's preparation or reset
+   command on the outer host.
+
+The Microsoft [Hyper-V integration service registration documentation](https://learn.microsoft.com/virtualization/hyper-v-on-windows/user-guide/make-integration-service)
+explains the host registry requirement, and the
+[Podman hyperv-prep manual](https://docs.podman.io/en/latest/markdown/podman-system-hyperv-prep.1.html)
+describes the preparation operation.
 
 ## Following upstream
 

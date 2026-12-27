@@ -19,6 +19,8 @@ param(
     [switch]$CrashRecovery,
     [switch]$TestGlobalAliasOnIsolatedHost,
     [switch]$KeepSandbox,
+    [switch]$IncludeAllPipes,
+    [switch]$RequireHyperVGuest,
     [ValidateRange(1, 16)][int]$CPUs = 2,
     [ValidateRange(1024, 32768)][int]$MemoryMiB = 2048,
     [ValidateRange(10, 100)][int]$DiskGiB = 20
@@ -39,6 +41,9 @@ $script:Bundle = $null
 $script:WslExe = Join-Path ([Environment]::SystemDirectory) 'wsl.exe'
 $script:CurlExe = Join-Path ([Environment]::SystemDirectory) 'curl.exe'
 $script:WatchedPipes = @('docker_engine', 'dockerDesktopLinuxEngine', 'dockerDesktopWindowsEngine')
+$script:ProtectedPodmanPipes = @()
+$script:ObservationContext = $null
+$script:GuestIsolation = $false
 $script:Root = $null
 $script:RootCreated = $false
 $script:ReportCreated = $false
@@ -63,13 +68,29 @@ function Test-InDirectory {
     return $full.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)
 }
 
+function Convert-NativeOutput {
+    param([byte[]]$Bytes, [bool]$Wsl = $false)
+    if ($null -eq $Bytes -or $Bytes.Length -eq 0) { return '' }
+    $unicode = $Bytes.Length -ge 2 -and $Bytes[0] -eq 255 -and $Bytes[1] -eq 254
+    # The redirected WSL CLI can return UTF-16LE without a BOM. In particular,
+    # the CR/LF of quiet listings always contains a NUL in that encoding.
+    if ($Wsl -and -not $unicode -and $Bytes.Length % 2 -eq 0) {
+        for ($i = 1; $i -lt $Bytes.Length; $i += 2) {
+            if ($Bytes[$i] -eq 0) { $unicode = $true; break }
+        }
+    }
+    $encoding = if ($unicode) { [Text.Encoding]::Unicode } else { [Text.Encoding]::UTF8 }
+    return $encoding.GetString($Bytes).TrimStart([char]0xFEFF)
+}
+
 function Invoke-Native {
     param(
         [Parameter(Mandatory)][string]$Exe,
         [Parameter(Mandatory)][string[]]$Arguments,
         [hashtable]$Environment,
         [int]$TimeoutSeconds = 120,
-        [switch]$AllowFailure
+        [switch]$AllowFailure,
+        [string]$ObservationLabel
     )
     $si = [Diagnostics.ProcessStartInfo]::new()
     $si.FileName = $Exe
@@ -90,19 +111,22 @@ function Invoke-Native {
         }
     }
     $process = [Diagnostics.Process]::new()
+    $stdoutBuffer = [IO.MemoryStream]::new()
+    $stderrBuffer = [IO.MemoryStream]::new()
+    $loggedArgs = if ($ObservationLabel) { @($ObservationLabel) } else { $Arguments }
     $process.StartInfo = $si
     try {
         [void]$process.Start()
         $process.StandardInput.Close()
-        $stdoutTask = $process.StandardOutput.ReadToEndAsync()
-        $stderrTask = $process.StandardError.ReadToEndAsync()
+        $stdoutTask = $process.StandardOutput.BaseStream.CopyToAsync($stdoutBuffer)
+        $stderrTask = $process.StandardError.BaseStream.CopyToAsync($stderrBuffer)
         if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
             # Kill only the CLI process we created; not its entire process tree.
             try { $process.Kill() } catch { }
             [void]$process.WaitForExit(5000)
-            $message = "Timed out after $TimeoutSeconds seconds: $Exe $($Arguments -join ' ')"
+            $message = "Timed out after $TimeoutSeconds seconds: $([IO.Path]::GetFileName($Exe)) $($loggedArgs -join ' ')"
             if ($AllowFailure) {
-                $script:Commands.Add([pscustomobject]@{ exe = [IO.Path]::GetFileName($Exe); arguments = $Arguments; exitCode = 124; stderr = $message })
+                $script:Commands.Add([pscustomobject]@{ exe = [IO.Path]::GetFileName($Exe); arguments = $loggedArgs; exitCode = 124; stderr = $message })
                 return [pscustomobject]@{ exitCode = 124; stdout = ''; stderr = $message }
             }
             throw $message
@@ -110,8 +134,9 @@ function Invoke-Native {
         if (-not $stdoutTask.Wait(5000) -or -not $stderrTask.Wait(5000)) {
             throw "Output streams did not close: $Exe"
         }
-        $stdout = $stdoutTask.Result.Replace([string][char]0, '')
-        $stderr = $stderrTask.Result.Replace([string][char]0, '')
+        $wslOutput = [IO.Path]::GetFileName($Exe) -ieq 'wsl.exe'
+        $stdout = Convert-NativeOutput $stdoutBuffer.ToArray() $wslOutput
+        $stderr = Convert-NativeOutput $stderrBuffer.ToArray() $wslOutput
         $result = [pscustomobject]@{
             exitCode = $process.ExitCode
             stdout = $stdout
@@ -120,9 +145,9 @@ function Invoke-Native {
         # Keep diagnostics bounded; do not dump configuration files or secrets.
         $script:Commands.Add([pscustomobject]@{
             exe = [IO.Path]::GetFileName($Exe)
-            arguments = $Arguments
+            arguments = $loggedArgs
             exitCode = $result.exitCode
-            stderr = $stderr.Substring(0, [Math]::Min(2000, $stderr.Length))
+            stderr = $(if ($ObservationLabel) { '<inventory diagnostic omitted>' } else { $stderr.Substring(0, [Math]::Min(2000, $stderr.Length)) })
         })
         if (-not $AllowFailure -and $result.exitCode -ne 0) {
             throw "Exit $($result.exitCode): $Exe $($Arguments -join ' ') - $stderr $stdout"
@@ -130,6 +155,8 @@ function Invoke-Native {
         return $result
     } finally {
         $process.Dispose()
+        $stdoutBuffer.Dispose()
+        $stderrBuffer.Dispose()
     }
 }
 
@@ -201,7 +228,7 @@ function Get-PipeProbe {
 function Get-WatchedPipes {
     $names = Get-PipeNames
     $result = [ordered]@{}
-    foreach ($name in $script:WatchedPipes) {
+    foreach ($name in @($script:WatchedPipes + $script:ProtectedPodmanPipes | Sort-Object -Unique)) {
         if ($names -contains $name) {
             $result[$name] = Get-PipeProbe -Name $name
         } else {
@@ -213,13 +240,13 @@ function Get-WatchedPipes {
 
 function Assert-ProtectedPipes {
     param($Before, $After, [switch]$IgnoreDockerAlias)
-    foreach ($name in $script:WatchedPipes) {
+    foreach ($name in @($script:WatchedPipes + $script:ProtectedPodmanPipes | Sort-Object -Unique)) {
         if ($IgnoreDockerAlias -and $name -eq 'docker_engine') { continue }
         $a = $Before[$name]
         $b = $After[$name]
         Assert-True ($a.present -eq $b.present) "Protected pipe changed presence: $name"
-        if ($null -ne $a.pid -and $null -ne $b.pid) {
-            Assert-True ($a.pid -eq $b.pid) "Protected pipe owner changed: $name"
+        if ($null -ne $a.pid) {
+            Assert-True ($null -ne $b.pid -and $a.pid -eq $b.pid) "Protected pipe owner changed or is no longer observable: $name"
         } elseif ($a.present) {
             # Do not pretend ownership was verified when access was denied.
             Write-Warning "Owner unavailable for $name; presence only was compared."
@@ -263,35 +290,293 @@ function Get-ConfigFingerprint {
 
 function Get-DockerObservation {
     $docker = @(Get-Command docker.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1)
-    if ($docker.Count -eq 0) { return [pscustomobject]@{ activeContext = $null; desktopVersion = $null; available = $false } }
+    if ($docker.Count -eq 0) { return [pscustomobject]@{ activeContext = $null; desktopVersion = $null; available = $false; containers = (New-Inventory 'unavailable' @() 'Docker CLI is absent.') } }
     $active = Invoke-Native -Exe $docker[0].Source -Arguments @('context', 'show') -TimeoutSeconds 15 -AllowFailure
-    # Never switch context, never use the implicit default for a server query.
-    $desktop = Invoke-Native -Exe $docker[0].Source -Arguments @('--context', 'desktop-linux', 'version', '--format', '{{.Server.Version}}') -TimeoutSeconds 20 -AllowFailure
+    # Inspect context metadata before sending any server request. Never use an
+    # implicit default, arbitrary remote endpoint or context override.
+    $endpoint = Invoke-Native -Exe $docker[0].Source -Arguments @('context', 'inspect', 'desktop-linux', '--format', '{{.Endpoints.docker.Host}}') -TimeoutSeconds 15 -AllowFailure -ObservationLabel 'Docker Desktop local endpoint'
+    $desktop = $null
+    $containers = New-Inventory 'unavailable' @() 'Desktop context could not be verified as a local Named Pipe.'
+    if ($endpoint.exitCode -eq 0 -and $endpoint.stdout.Trim() -in @('npipe:////./pipe/dockerDesktopLinuxEngine', 'npipe:////./pipe/docker_engine', 'npipe:////./pipe/docker_engine_linux')) {
+        $desktop = Invoke-Native -Exe $docker[0].Source -Arguments @('--context', 'desktop-linux', 'version', '--format', '{{.Server.Version}}') -TimeoutSeconds 20 -AllowFailure
+        if ($desktop.exitCode -eq 0) {
+            $containers = Get-ContainerInventory -Exe $docker[0].Source -Prefix @('--context','desktop-linux') -Label 'Docker Desktop'
+        } else { $containers = New-Inventory 'unavailable' @() 'Docker Desktop API was unavailable.' }
+    }
     return [pscustomobject]@{
+        containers = $containers
         activeContext = $(if ($active.exitCode -eq 0) { $active.stdout.Trim() } else { $null })
-        desktopVersion = $(if ($desktop.exitCode -eq 0) { $desktop.stdout.Trim() } else { $null })
-        available = ($desktop.exitCode -eq 0)
+        desktopVersion = $(if ($null -ne $desktop -and $desktop.exitCode -eq 0) { $desktop.stdout.Trim() } else { $null })
+        available = ($null -ne $desktop -and $desktop.exitCode -eq 0)
     }
 }
 
+function Get-JsonProperty {
+    param($Object, [string]$Name, $Default = $null)
+    if ($null -eq $Object) { return $Default }
+    $property = $Object.PSObject.Properties[$Name]
+    if ($null -eq $property) { return $Default }
+    return $property.Value
+}
+
+function Get-ConfiguredPodmanMachines {
+    # The machine JSON is read locally only; never include its SSH key path,
+    # guest user name, mounts or full contents in the result report.
+    $root = Join-Path ([Environment]::GetEnvironmentVariable('USERPROFILE')) '.config\containers\podman\machine'
+    foreach ($providerName in @('wsl', 'hyperv')) {
+        $directory = Join-Path $root $providerName
+        if (-not (Test-Path -LiteralPath $directory -PathType Container)) { continue }
+        foreach ($file in @(Get-ChildItem -LiteralPath $directory -File -Filter '*.json' | Sort-Object Name)) {
+            if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+            try {
+                $config = Get-Content -LiteralPath $file.FullName -Raw | ConvertFrom-Json
+                $name = [string](Get-JsonProperty $config 'Name')
+                if ([string]::IsNullOrWhiteSpace($name)) { continue }
+                $policy = Get-JsonProperty $config 'WindowsPipe'
+                $pipe = $null
+                if ($null -eq $policy -or (Get-JsonProperty $policy 'NamedPipe' $true)) {
+                    $pipe = [string](Get-JsonProperty $policy 'NamedPipeName')
+                    if (-not $pipe) {
+                        $pipe = if ($name.StartsWith('podman-')) { $name } else { "podman-$name" }
+                    }
+                }
+                [pscustomobject]@{
+                    name = $name; provider = $providerName; pipe = $pipe
+                    ssh = (Get-JsonProperty $config 'SSH'); hostUser = (Get-JsonProperty $config 'HostUser')
+                }
+            } catch {
+                # The file hash is still checked; never guess an API target.
+                Write-Warning "A $providerName machine configuration could not be parsed."
+            }
+        }
+    }
+}
+
+function Get-RunPipeNames {
+    foreach ($letter in @('w', 'h')) {
+        $name = "podman-pp-$($script:RunId)-$letter"
+        $name
+        "$name-a"
+        "$name-b"
+    }
+    "podman-pp-probe-$($script:RunId)"
+}
+
+function Get-ReportedPipeNames {
+    param([string[]]$Names, [switch]$All)
+    if ($All) { return @($Names | Sort-Object -Unique) }
+    $allowed = @($script:WatchedPipes + $script:ProtectedPodmanPipes + @('docker_engine_linux') + @(Get-RunPipeNames))
+    return @($Names | Where-Object { $_ -in $allowed } | Sort-Object -Unique)
+}
+
+function New-Inventory {
+    param([string]$Status, [object[]]$Items = @(), [string]$Detail = '')
+    return [pscustomobject]@{ status = $Status; items = @($Items); detail = $Detail }
+}
+
+function Get-WslInventory {
+    param($Configured)
+    $lxss = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss'
+    try {
+        if (-not (Test-Path -LiteralPath $lxss)) { return New-Inventory 'observed' }
+        $registered = @(Get-ChildItem -LiteralPath $lxss -ErrorAction Stop | ForEach-Object {
+            $value = Get-ItemProperty -LiteralPath $_.PSPath -ErrorAction Stop
+            $name = Get-JsonProperty $value 'DistributionName'
+            if ($name) {
+                [pscustomobject]@{ id = $_.PSChildName; name = [string]$name; version = (Get-JsonProperty $value 'Version') }
+            }
+        })
+        if ($registered.Count -eq 0) { return New-Inventory 'observed' }
+        $all = Invoke-Native -Exe $script:WslExe -Arguments @('--list', '--quiet') -TimeoutSeconds 30 -AllowFailure -ObservationLabel 'WSL distribution inventory'
+        $run = Invoke-Native -Exe $script:WslExe -Arguments @('--list', '--running', '--quiet') -TimeoutSeconds 30 -AllowFailure -ObservationLabel 'WSL running distribution inventory'
+        $allNames = @($all.stdout -split '\r?\n' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        $running = @($run.stdout -split '\r?\n' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        $statesKnown = $all.exitCode -eq 0 -and $run.exitCode -eq 0
+        if ($statesKnown) {
+            foreach ($d in $registered) { if ($d.name -notin $allNames) { $statesKnown = $false } }
+            foreach ($name in $running) { if ($name -notin $registered.name) { $statesKnown = $false } }
+        }
+        $known = @($Configured | Where-Object provider -eq 'wsl' | ForEach-Object name)
+        $entries = @($registered | Sort-Object id | ForEach-Object {
+            $related = $_.name -in $known -or $_.name -in @('docker-desktop', 'docker-desktop-data')
+            [pscustomobject]@{
+                id = [string]$_.id; name = $(if ($related) { $_.name } else { $null })
+                version = $_.version
+                state = $(if (-not $statesKnown) { 'unknown' } elseif ($_.name -in $running) { 'running' } else { 'stopped' })
+            }
+        })
+        if (-not $statesKnown) { return New-Inventory 'partial' $entries 'Registry identities observed; WSL running-state output could not be verified.' }
+        return New-Inventory 'observed' $entries
+    } catch { return New-Inventory 'unavailable' @() 'WSL inventory could not be read.' }
+}
+
+function Get-HyperVInventory {
+    param($Configured)
+    if (-not (Get-Command Get-VM -ErrorAction SilentlyContinue)) {
+        return New-Inventory 'unavailable' @() 'Hyper-V PowerShell cmdlets are unavailable.'
+    }
+    try {
+        $known = @($Configured | Where-Object provider -eq 'hyperv' | ForEach-Object name)
+        $items = @(Get-VM -ErrorAction Stop | Sort-Object Id | ForEach-Object {
+            $related = $_.Name -in $known -or $_.Name -in @('DockerDesktopVM', 'MobyLinuxVM')
+            [pscustomobject]@{ id = [string]$_.Id; name = $(if ($related) { $_.Name } else { $null }); state = [string]$_.State }
+        })
+        return New-Inventory 'observed' $items
+    } catch { return New-Inventory 'unavailable' @() 'Hyper-V inventory could not be read with current rights.' }
+}
+
+function Convert-ContainerInspectLine {
+    param([string]$Line)
+    $fields = $Line.Split('|')
+    if ($fields.Count -ne 5 -or $fields[0] -notmatch '^[a-fA-F0-9]{64}$' -or -not $fields[1]) {
+        throw 'Unexpected container inspect output.'
+    }
+    [pscustomobject]@{ id = $fields[0]; state = $fields[1]; startedAt = $fields[2]; finishedAt = $fields[3]; restartCount = $fields[4] }
+}
+
+function Get-ContainerInventory {
+    param([string]$Exe, [string[]]$Prefix, [hashtable]$Environment, [string]$Label)
+    try {
+        $list = Invoke-Native -Exe $Exe -Arguments ($Prefix + @('ps', '--all', '--quiet', '--no-trunc')) -Environment $Environment -TimeoutSeconds 30 -AllowFailure -ObservationLabel "$Label container IDs"
+        if ($list.exitCode -ne 0) { return New-Inventory 'unavailable' @() 'Container listing failed.' }
+        $ids = @($list.stdout -split '\r?\n' | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Sort-Object -Unique)
+        foreach ($id in $ids) { if ($id -notmatch '^[a-fA-F0-9]{64}$') { return New-Inventory 'unavailable' @() 'Unexpected container ID output.' } }
+        $items = [System.Collections.Generic.List[object]]::new()
+        $format = '{{.Id}}|{{.State.Status}}|{{json .State.StartedAt}}|{{json .State.FinishedAt}}|{{.RestartCount}}'
+        for ($i = 0; $i -lt $ids.Count; $i += 48) {
+            $end = [Math]::Min($i + 47, $ids.Count - 1)
+            $r = Invoke-Native -Exe $Exe -Arguments ($Prefix + @('inspect', '--type', 'container', '--format', $format) + @($ids[$i..$end])) -Environment $Environment -TimeoutSeconds 60 -AllowFailure -ObservationLabel "$Label container state/startedAt"
+            if ($r.exitCode -ne 0) { return New-Inventory 'unavailable' @() 'Container inspection failed or the container set changed while reading.' }
+            foreach ($line in @($r.stdout -split '\r?\n' | Where-Object { $_ })) { $items.Add((Convert-ContainerInspectLine $line)) }
+        }
+        $observed = @($items.ToArray() | Sort-Object id)
+        if (($ids -join ',') -ne (@($observed | ForEach-Object id) -join ',')) {
+            return New-Inventory 'unavailable' @() 'Container listing and inspection disagree.'
+        }
+        return New-Inventory 'observed' $observed
+    } catch { return New-Inventory 'unavailable' @() 'Container inventory could not be read.' }
+}
+
+function Get-PodmanMachineInventory {
+    param($Configured, $WslInventory, $HyperVInventory)
+    foreach ($m in @($Configured | Sort-Object provider,name)) {
+        $inventory = if ($m.provider -eq 'wsl') { $WslInventory } else { $HyperVInventory }
+        $match = @($inventory.items | Where-Object { $_.name -eq $m.name })
+        $state = if ($inventory.status -eq 'unavailable') { 'unknown' } elseif ($match.Count -eq 1) { $match[0].state } else { 'not-registered' }
+        $id = if ($match.Count -eq 1) { $match[0].id } else { $null }
+        $containers = New-Inventory 'unavailable' @() 'Only already-running, known local Podman machines are queried.'
+        if ($state -eq 'running') {
+            # Reconstruct ONLY the machine-local SSH endpoint from its config
+            # (the upstream connection/add.go convention), never use a default
+            # or arbitrary remote connection. Use an isolated client home.
+            try {
+                $port = [int](Get-JsonProperty $m.ssh 'Port' 0)
+                $key = [string](Get-JsonProperty $m.ssh 'IdentityPath')
+                $uid = [int](Get-JsonProperty $m.hostUser 'UID' -1)
+                $user = [string](Get-JsonProperty $m.ssh 'RemoteUsername')
+                $rootful = Get-JsonProperty $m.hostUser 'Rootful' $false
+                if ($port -gt 0 -and $port -le 65535 -and (Test-Path -LiteralPath $key -PathType Leaf) -and
+                    ($rootful -or ($uid -ge 0 -and $user -match '^[a-zA-Z0-9_.-]+$'))) {
+                    if ($null -eq $script:ObservationContext) { $script:ObservationContext = New-TestContext 'wsl' -Observation }
+                    $uri = if ($rootful) { "ssh://root@127.0.0.1:$port/run/podman/podman.sock" } else { "ssh://$user@127.0.0.1:$port/run/user/$uid/podman/podman.sock" }
+                    $containers = Get-ContainerInventory -Exe $script:Bundle.Podman -Prefix @('--url', $uri, '--identity', $key) -Environment $script:ObservationContext.Env -Label 'Existing local Podman'
+                }
+            } catch { $containers = New-Inventory 'unavailable' @() 'Local Podman SSH endpoint could not be inspected.' }
+        }
+        [pscustomobject]@{ name = $m.name; provider = $m.provider; id = $id; state = $state; pipe = $m.pipe; containers = $containers }
+    }
+}
+
+function Get-HVSockRegistryFingerprint {
+    $key = $null
+    try {
+        $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\Microsoft\Windows NT\CurrentVersion\Virtualization\GuestCommunicationServices', $false)
+        if ($null -eq $key) { return [pscustomobject]@{ status = 'observed'; sha256 = '<absent>' } }
+        $values = [ordered]@{}
+        foreach ($name in @($key.GetSubKeyNames() | Sort-Object)) {
+            $sub = $key.OpenSubKey($name, $false)
+            if ($null -eq $sub) { throw 'Registry entry changed during observation.' }
+            try {
+                $data = [ordered]@{}
+                foreach ($v in @($sub.GetValueNames() | Sort-Object)) {
+                    $data[$v] = [ordered]@{ kind = [string]$sub.GetValueKind($v); value = $sub.GetValue($v, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) }
+                }
+                $values[$name] = $data
+            } finally { $sub.Dispose() }
+        }
+        $bytes = [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $values -Depth 6 -Compress))
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try {
+            $hash = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '')
+        } finally { $sha.Dispose() }
+        return [pscustomobject]@{ status = 'observed'; sha256 = $hash }
+    } catch { return [pscustomobject]@{ status = 'unavailable'; sha256 = $null } }
+    finally { if ($null -ne $key) { $key.Dispose() } }
+}
+
 function Get-HostSnapshot {
+    $configured = @(Get-ConfiguredPodmanMachines)
+    $wsl = Get-WslInventory $configured
+    $hyperv = Get-HyperVInventory $configured
     return [pscustomobject]@{
-        pipes = @(Get-PipeNames)
+        pipes = @(Get-ReportedPipeNames -Names @(Get-PipeNames) -All:$IncludeAllPipes)
         watched = Get-WatchedPipes
         configHashes = Get-ConfigFingerprint
+        hvsockRegistry = Get-HVSockRegistryFingerprint
         docker = Get-DockerObservation
+        wsl = $wsl
+        hyperv = $hyperv
+        podmanMachines = @(Get-PodmanMachineInventory $configured $wsl $hyperv)
     }
+}
+
+function Assert-InventoryUnchanged {
+    param([string]$Name, $Before, $After)
+    if ($Before.status -eq 'unavailable') {
+        Add-Check $Name 'SKIP' $Before.detail
+        return
+    }
+    Assert-True ($After.status -ne 'unavailable') "$Name inventory became unavailable."
+    if ($Before.status -eq 'partial') {
+        $a = @($Before.items | ForEach-Object { [pscustomobject]@{ id = $_.id; name = $_.name; version = $_.version } })
+        $b = @($After.items | ForEach-Object { [pscustomobject]@{ id = $_.id; name = $_.name; version = $_.version } })
+        Assert-True ((ConvertTo-Json -InputObject $a -Compress) -eq (ConvertTo-Json -InputObject $b -Compress)) "$Name registered identities changed."
+        Add-Check "$Name/identities" 'PASS' 'Registered identities are unchanged.'
+        Add-Check "$Name/state" 'SKIP' $Before.detail
+        return
+    }
+    Assert-True ($After.status -eq 'observed') "$Name inventory is no longer fully observable."
+    Assert-True ((ConvertTo-Json -InputObject @($Before.items) -Depth 8 -Compress) -eq (ConvertTo-Json -InputObject @($After.items) -Depth 8 -Compress)) "$Name identities, states or timestamps changed."
+    Add-Check $Name 'PASS' 'Observable identities, states and relevant timestamps are unchanged.'
 }
 
 function Assert-HostUnchanged {
     param($Before, $After)
     Assert-ProtectedPipes $Before.watched $After.watched
+    Assert-True (('docker_engine_linux' -in $Before.pipes) -eq ('docker_engine_linux' -in $After.pipes)) 'Protected Docker Linux alias changed presence.'
     Assert-True ((ConvertTo-Json -InputObject $Before.configHashes -Compress) -eq (ConvertTo-Json -InputObject $After.configHashes -Compress)) 'Existing Docker or Podman configuration fingerprints changed.'
     Assert-True ($Before.docker.activeContext -eq $After.docker.activeContext) 'Selected Docker Context changed.'
     if ($Before.docker.available) {
         Assert-True ($After.docker.available -and $Before.docker.desktopVersion -eq $After.docker.desktopVersion) 'Previously reachable Docker Desktop context changed or is now unavailable.'
     } else { Add-Check 'docker-desktop-api' 'SKIP' 'The desktop-linux context was not reachable at baseline.' }
-    Add-Check 'host-coexistence' 'PASS' 'Protected pipe presence/observable owners, configuration fingerprints and selected context are unchanged.'
+    if ($Before.hvsockRegistry.status -eq 'observed') {
+        Assert-True ($After.hvsockRegistry.status -eq 'observed' -and $Before.hvsockRegistry.sha256 -eq $After.hvsockRegistry.sha256) 'Global Hyper-V Socket service registry changed or became unreadable.'
+        Add-Check 'hvsock-global-registry' 'PASS' 'The HVSock service registry fingerprint is unchanged.'
+    } else { Add-Check 'hvsock-global-registry' 'SKIP' 'Registry fingerprint unavailable at baseline.' }
+    Assert-InventoryUnchanged 'docker-containers' $Before.docker.containers $After.docker.containers
+    Assert-InventoryUnchanged 'wsl-distributions' $Before.wsl $After.wsl
+    Assert-InventoryUnchanged 'hyperv-vms' $Before.hyperv $After.hyperv
+    $a = @($Before.podmanMachines | ForEach-Object { [pscustomobject]@{ name = $_.name; provider = $_.provider; pipe = $_.pipe } })
+    $b = @($After.podmanMachines | ForEach-Object { [pscustomobject]@{ name = $_.name; provider = $_.provider; pipe = $_.pipe } })
+    Assert-True ((ConvertTo-Json -InputObject $a -Compress) -eq (ConvertTo-Json -InputObject $b -Compress)) 'Existing Podman machine identities changed.'
+    for ($i = 0; $i -lt $Before.podmanMachines.Count; $i++) {
+        $old = $Before.podmanMachines[$i]; $new = $After.podmanMachines[$i]
+        if ($null -ne $old.id) { Assert-True ($old.id -eq $new.id) "Existing Podman machine identity changed: $($old.name)" }
+        if ($old.state -ne 'unknown') { Assert-True ($old.state -eq $new.state) "Existing Podman machine state changed: $($old.name)" }
+        else { Add-Check "podman-machine/$($old.name)/state" 'SKIP' 'Machine state was not observable at baseline.' }
+        Assert-InventoryUnchanged "podman-machine/$($old.name)/containers" $old.containers $new.containers
+    }
+    Add-Check 'host-coexistence' 'PASS' 'Protected pipes, config hashes, selected context and observable inventories are unchanged; see individual SKIP entries for coverage.'
 }
 
 function Get-WslNames {
@@ -354,7 +639,7 @@ function Get-ProviderBlockReason {
             }
             foreach ($purpose in @('Network', 'Events')) {
                 if (@($registry | Where-Object { $_.purpose -eq $purpose -and $_.persistent }).Count -eq 0) {
-                    return "Persistent Podman HVSock entry for $purpose is missing. The test will not prepare the host."
+                    return "Persistent Podman HVSock entry for $purpose is missing. The test will not prepare this host; use a dedicated nested Hyper-V guest."
                 }
             }
             # A running Podman VM outside the isolated config tree is invisible
@@ -369,8 +654,9 @@ function Get-ProviderBlockReason {
 }
 
 function New-TestContext {
-    param([string]$Backend)
-    $root = Join-Path $script:Root $Backend.Substring(0, 1)
+    param([string]$Backend, [switch]$Observation)
+    $leaf = if ($Observation) { 'o' } else { $Backend.Substring(0, 1) }
+    $root = Join-Path $script:Root $leaf
     Assert-True (-not (Test-Path -LiteralPath $root)) "Test directory already exists: $root"
     $testHome = Join-Path $root 'h'
     $data = Join-Path $root 'd'
@@ -476,6 +762,15 @@ function Assert-TestPipe {
     Assert-True ($null -ne $p.path -and [string]::Equals($p.path, $expected, [StringComparison]::OrdinalIgnoreCase)) "Pipe $Name is not served by the expected portable proxy."
     Add-Check "$($Context.Backend)/pipe/$Name" 'PASS' "Podman API, owner PID $($p.pid), $($p.process)"
     return $p
+}
+
+function Assert-CollisionListenerOwner {
+    param([IO.Pipes.NamedPipeServerStream]$Listener, [string]$Name)
+    $pending = $Listener.WaitForConnectionAsync()
+    $probe = Get-PipeProbe -Name $Name
+    Assert-True ($pending.Wait(5000)) 'Synthetic collision listener did not accept the probe.'
+    Assert-True ($probe.pid -eq $PID) 'The synthetic collision listener is not owned by this test process.'
+    $Listener.Disconnect()
 }
 
 function Wait-PipeAbsent {
@@ -594,12 +889,14 @@ function Invoke-ProviderTests {
         Add-Check "$Backend/private-only" 'PASS' 'Private pipe enabled; Docker alias untouched.'
 
         # A fake listener is created on a uniquely generated pipe, never docker_engine.
-        $listener = [IO.Pipes.NamedPipeServerStream]::new($ctx.PrivateA, [IO.Pipes.PipeDirection]::InOut)
+        $listener = [IO.Pipes.NamedPipeServerStream]::new($ctx.PrivateA, [IO.Pipes.PipeDirection]::InOut, 1, [IO.Pipes.PipeTransmissionMode]::Byte, [IO.Pipes.PipeOptions]::Asynchronous)
         try {
+            Assert-CollisionListenerOwner $listener $ctx.PrivateA
             $collision = Invoke-TestPodman $ctx @('machine', 'start', '--update-connection=false', $ctx.Name) -TimeoutSeconds 120 -AllowFailure
-            Assert-True ($collision.exitCode -ne 0) 'Starting with an occupied private pipe unexpectedly succeeded.'
+            Assert-True ($collision.exitCode -eq 125 -and $collision.stderr -match '(?i)named pipe.+is in use') 'Startup did not reject the occupied private pipe with the expected error.'
             Assert-True ((Get-PipeNames) -contains $ctx.PrivateA) 'The collision listener was removed.'
-            Add-Check "$Backend/custom-name-collision" 'PASS' 'An occupied private pipe rejected startup without replacing the listener.'
+            Assert-CollisionListenerOwner $listener $ctx.PrivateA
+            Add-Check "$Backend/custom-name-collision" 'PASS' "Occupied private pipe rejected startup; unchanged synthetic owner PID $PID."
         } finally { $listener.Dispose() }
         Wait-PipeAbsent $ctx.PrivateA
 
@@ -689,6 +986,13 @@ function Assert-GlobalTestHost {
     Assert-True (-not $Before.docker.available) 'Docker Desktop is reachable; refusing global alias tests.'
 }
 
+function Test-HyperVGuest {
+    try {
+        $system = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop
+        return $system.Manufacturer -eq 'Microsoft Corporation' -and $system.Model -eq 'Virtual Machine'
+    } catch { return $false }
+}
+
 function Invoke-SelfTest {
     $ctx = New-TestContext 'wsl'
     try {
@@ -696,14 +1000,31 @@ function Invoke-SelfTest {
         Assert-True (Test-InDirectory (Join-Path $ctx.Root 'file') $ctx.Root) 'Path guard rejected an inside path.'
         Assert-True (-not (Test-InDirectory ($ctx.Root + '-outside\file') $ctx.Root)) 'Path guard accepted an outside path.'
         $name = "podman-pp-probe-$($script:RunId)"
-        $listener = [IO.Pipes.NamedPipeServerStream]::new($name, [IO.Pipes.PipeDirection]::InOut)
+        $listener = [IO.Pipes.NamedPipeServerStream]::new($name, [IO.Pipes.PipeDirection]::InOut, 1, [IO.Pipes.PipeTransmissionMode]::Byte, [IO.Pipes.PipeOptions]::Asynchronous)
         try {
             Assert-True ((Get-PipeNames) -contains $name) 'Pipe enumeration did not find the unique test listener.'
-            $probe = Get-PipeProbe -Name $name
-            Assert-True ($probe.pid -eq $PID) 'Pipe probe returned the wrong Windows process ID.'
+            Assert-CollisionListenerOwner $listener $name
+            Assert-CollisionListenerOwner $listener $name
+            $filtered = @(Get-ReportedPipeNames -Names @($name,'unrelated-private-session','docker_engine'))
+            Assert-True ($filtered.Count -eq 2 -and $filtered -notcontains 'unrelated-private-session') 'Default pipe report leaked an unrelated name.'
+            Assert-True (@(Get-ReportedPipeNames -Names @($name,'unrelated-private-session') -All).Count -eq 2) 'Explicit full pipe inventory failed.'
+            $unicode = '測試-WSL' + [char]10
+            Assert-True ((Convert-NativeOutput ([Text.Encoding]::Unicode.GetBytes($unicode)) $true) -ceq $unicode) 'WSL UTF-16LE decoder failed.'
+            Assert-True ((Convert-NativeOutput ([Text.Encoding]::UTF8.GetBytes($unicode)) $true) -ceq $unicode) 'WSL UTF-8 decoder failed.'
+            $id = 'a' * 64
+            $container = Convert-ContainerInspectLine "$id|running|start|finish|0"
+            Assert-True ($container.id -eq $id -and $container.startedAt -eq 'start') 'Container inventory parser failed.'
+            $fixture = New-Inventory 'observed' @($container)
+            Assert-InventoryUnchanged 'selftest/container-comparison' $fixture $fixture
+            $changed = New-Inventory 'observed' @((Convert-ContainerInspectLine "$id|running|later|finish|1"))
+            $rejected = $false
+            try { Assert-InventoryUnchanged 'selftest/changed-fixture' $fixture $changed } catch { $rejected = $true }
+            Assert-True $rejected 'Container start/restart change was not detected.'
         } finally { $listener.Dispose() }
         Wait-PipeAbsent $name
-        Add-Check 'selftest' 'PASS' 'Actual isolated machine info and connections; named pipe enumeration and owner PID verified without starting a VM.'
+        $fixtureSnapshot = Get-HostSnapshot
+        Assert-True ($null -ne $fixtureSnapshot.wsl -and $null -ne $fixtureSnapshot.hyperv -and $null -ne $fixtureSnapshot.docker.containers -and $null -ne $fixtureSnapshot.hvsockRegistry) 'Host inventory shape is incomplete.'
+        Add-Check 'selftest' 'PASS' 'Actual isolated paths/connections, repeat owner probe, pipe privacy, WSL encoding and container comparison verified without starting a VM.'
     } finally {
         Remove-Item -LiteralPath $ctx.Root -Recurse -Force
     }
@@ -746,6 +1067,10 @@ try {
     [void][IO.Directory]::CreateDirectory($script:Root)
     $script:RootCreated = $true
 
+    $script:GuestIsolation = Test-HyperVGuest
+    if ($RequireHyperVGuest) {
+        Assert-True $script:GuestIsolation 'Expected a Microsoft Hyper-V Windows guest; refusing to run on the outer host.'
+    }
     if ($SelfTest) {
         Invoke-SelfTest
     } elseif (-not $Run) {
@@ -759,6 +1084,7 @@ try {
         $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
         Assert-True (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) 'Run from a non-elevated PowerShell session; the test must not have rights to install features or alter shared Hyper-V registry entries.'
         Assert-True (Test-Path -LiteralPath $script:CurlExe -PathType Leaf) 'Windows curl.exe is required for Unix socket verification.'
+        $script:ProtectedPodmanPipes = @(Get-ConfiguredPodmanMachines | ForEach-Object pipe | Where-Object { $_ } | Sort-Object -Unique)
         $before = Get-HostSnapshot
         if ($TestGlobalAliasOnIsolatedHost) { Assert-GlobalTestHost $before }
         $providers = if ($Provider -eq 'both') { @('wsl', 'hyperv') } else { @($Provider) }
@@ -780,13 +1106,18 @@ try {
             Assert-HostUnchanged $before $after
         } catch { Add-Check 'final-host-observation' 'FAIL' $_.Exception.Message; $exitCode = 1 }
     }
+    if ($null -ne $script:ObservationContext -and -not $KeepSandbox -and (Test-Path -LiteralPath $script:ObservationContext.Root -PathType Container)) {
+        try { Remove-Item -LiteralPath $script:ObservationContext.Root -Recurse -Force }
+        catch { Add-Check 'observation-cleanup' 'FAIL' 'Could not remove isolated observation directory.'; $exitCode = 1 }
+    }
     if ($script:RootCreated -and (Test-Path -LiteralPath $script:Root -PathType Container)) {
         if (-not $KeepSandbox -and @(Get-ChildItem -LiteralPath $script:Root -Force).Count -eq 0) {
             Remove-Item -LiteralPath $script:Root
         }
     }
     $report = [ordered]@{
-        schemaVersion = 1; runId = $script:RunId; provider = $Provider; bundleCommit = $script:BundleCommit
+        schemaVersion = 2; runId = $script:RunId; provider = $Provider; bundleCommit = $script:BundleCommit
+        fullPipeInventory = [bool]$IncludeAllPipes; detectedHyperVGuest = $script:GuestIsolation
         timeUtc = [DateTimeOffset]::UtcNow.ToString('o'); exitCode = $exitCode
         sandbox = $script:Root; results = $results; checks = @($script:Checks.ToArray())
         before = $before; after = $after; commands = @($script:Commands.ToArray())

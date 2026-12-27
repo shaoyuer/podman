@@ -53,7 +53,7 @@ jobs:
             finally { $stream.Dispose() }
             Copy-Item -LiteralPath $source -Destination $bundle
           }
-          Copy-Item -LiteralPath 'contrib/windows-pipe-policy/Test-WindowsPipePolicy.ps1','contrib/windows-pipe-policy/README.md','LICENSE' -Destination $bundle
+          Copy-Item -LiteralPath 'contrib/windows-pipe-policy/Test-WindowsPipePolicy.ps1','contrib/windows-pipe-policy/Initialize-DisposableHyperVGuest.ps1','contrib/windows-pipe-policy/README.md','LICENSE' -Destination $bundle
           $hashes = [ordered]@{}
           foreach ($file in (Get-ChildItem -LiteralPath $bundle -File | Sort-Object Name)) {
             $hashes[$file.Name] = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash
@@ -75,8 +75,16 @@ jobs:
           $script = Join-Path $bundle 'Test-WindowsPipePolicy.ps1'
           $tokens = $null
           $errors = $null
-          [void][System.Management.Automation.Language.Parser]::ParseFile($script, [ref]$tokens, [ref]$errors)
-          if ($errors.Count -gt 0) { $errors | Out-String | Write-Error }
+          foreach ($file in @($script, (Join-Path $bundle 'Initialize-DisposableHyperVGuest.ps1'))) {
+            [void][System.Management.Automation.Language.Parser]::ParseFile($file, [ref]$tokens, [ref]$errors)
+            if ($errors.Count -gt 0) { $errors | Out-String | Write-Error }
+          }
+          $guestPrep = Join-Path $bundle 'Initialize-DisposableHyperVGuest.ps1'
+          # Negative-only execution: neither invocation can reach host preparation.
+          pwsh -NoProfile -File $guestPrep -ExpectedComputerName $env:COMPUTERNAME
+          if ($LASTEXITCODE -eq 0) { throw 'Guest preparation accepted missing acknowledgement.' }
+          pwsh -NoProfile -File $guestPrep -ExpectedComputerName 'not-the-runner-guest' -ConfirmDisposableGuest
+          if ($LASTEXITCODE -eq 0) { throw 'Guest preparation accepted an incorrect computer name.' }
           $report = Join-Path $env:RUNNER_TEMP 'pipe-policy-selftest'
           pwsh -NoProfile -File $script -SelfTest -ReportDirectory $report -SandboxParent $env:RUNNER_TEMP
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
