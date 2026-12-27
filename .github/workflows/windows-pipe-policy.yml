@@ -1,0 +1,38 @@
+name: Windows pipe policy (downstream)
+
+on:
+  push:
+    branches:
+      - fix/windows-machine-pipe-policy
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-pipe-policy-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    if: github.repository == 'shaoyuer/podman'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Unit tests and machine test compilation
+        shell: pwsh
+        run: |
+          $tags = 'remote exclude_graphdriver_btrfs containers_image_openpgp'
+          go test -mod=vendor -tags $tags ./pkg/machine/define ./pkg/machine/vmconfigs ./pkg/machine -run '^(TestWindowsPipe|TestWindowsForwarding|TestCleanupStale)'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go test -mod=vendor -tags $tags ./pkg/machine/e2e -run '^$'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build Windows client
+        shell: pwsh
+        run: .\winmake.ps1 podman-remote
